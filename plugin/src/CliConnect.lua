@@ -291,4 +291,152 @@ function Request:awaitDecision(instanceMap, patch, onDecision: (string) -> ())
 	end
 end
 
+--[[
+	Tracks which `rojo connect` request, if any, a connection that is still
+	being set up reports to.
+
+	Every connection gets one, including those started from Studio, so that a
+	later `rojo connect` can take over a connection that is still connecting or
+	waiting for confirmation. Otherwise a confirmation whose `rojo connect` went
+	away (it was interrupted, or nobody could answer its prompt) could only be
+	answered in Studio, and every `rojo connect` after it would wait for a
+	plugin that never polls.
+]]
+local Session = {}
+Session.__index = Session
+
+CliConnect.Session = Session
+
+--[[
+	`onDecision` is called with "Accept" or "Abort" when a `rojo connect`
+	answers the confirmation.
+]]
+function Session.new(request, onDecision: (string) -> ())
+	local self = {
+		request = request,
+		-- Set once the connection is set up or has ended, after which there's
+		-- nothing left for a `rojo connect` to take over.
+		ended = false,
+		__onDecision = onDecision,
+		-- The changes awaiting confirmation, while they are.
+		__pending = nil,
+		__stopWaiting = nil,
+	}
+
+	return setmetatable(self, Session)
+end
+
+function Session:isForced(): boolean
+	return self.request ~= nil and self.request.force
+end
+
+--[[
+	Hands this connection to a newer `rojo connect` request. If changes are
+	awaiting confirmation, they're sent to it so it can answer.
+]]
+function Session:attach(request, statusText: string?)
+	local previous = self.request
+	self.request = request
+
+	if previous ~= nil and previous ~= request then
+		previous:failed("A newer 'rojo connect' took over this connection.")
+	end
+
+	if self.__pending == nil then
+		request:progress(statusText or "Studio is connecting...")
+		return
+	end
+
+	if self.__stopWaiting ~= nil then
+		self.__stopWaiting()
+		self.__stopWaiting = nil
+	end
+
+	if request.force then
+		-- The confirmation is already showing, so answer it like the CLI would.
+		request:progress("Accepting the changes Studio was asking to confirm...")
+		self.__onDecision("Accept")
+	else
+		self:__awaitDecision()
+	end
+end
+
+function Session:__awaitDecision()
+	local pending = self.__pending
+	self.__stopWaiting = self.request:awaitDecision(pending.instanceMap, pending.patch, self.__onDecision)
+end
+
+function Session:progress(text: string)
+	if self.request ~= nil then
+		self.request:progress(text)
+	end
+end
+
+--[[
+	Called when changes need confirming, before waiting for an answer.
+]]
+function Session:confirming(instanceMap, patch)
+	self.__pending = {
+		instanceMap = instanceMap,
+		patch = patch,
+	}
+
+	if self.request ~= nil then
+		self:__awaitDecision()
+	end
+end
+
+--[[
+	Called once the confirmation is answered, in Studio or by `rojo connect`.
+]]
+function Session:answered(decision: string)
+	self.__pending = nil
+
+	if self.__stopWaiting ~= nil then
+		self.__stopWaiting()
+		self.__stopWaiting = nil
+	end
+
+	if self.request ~= nil then
+		-- Remembered here rather than recognized from ServeSession's error
+		-- message, so the disconnect an abort causes is reported to the CLI
+		-- as an abort even if that message changes.
+		self.request.declined = decision == "Abort"
+	end
+end
+
+function Session:connected(projectName: string?)
+	self.ended = true
+
+	if self.request ~= nil then
+		self.request:connected(projectName)
+	end
+end
+
+--[[
+	Reports a disconnect to `rojo connect`. This only reports anything if the
+	connection never finished being set up.
+]]
+function Session:disconnected(details)
+	self.ended = true
+
+	if self.__stopWaiting ~= nil then
+		self.__stopWaiting()
+		self.__stopWaiting = nil
+	end
+
+	local request = self.request
+	if request == nil then
+		return
+	end
+
+	if details == nil then
+		request:aborted("The session was disconnected in Studio before it finished connecting.")
+	elseif request.declined then
+		request:aborted(tostring(details))
+	else
+		request:failed(tostring(details))
+	end
+end
+
 return CliConnect

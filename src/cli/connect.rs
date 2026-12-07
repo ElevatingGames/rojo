@@ -68,7 +68,12 @@ const SHOWN_PROPERTIES: usize = 6;
 ///
 /// If Studio has changes that would normally need confirming before syncing,
 /// they are listed and you are asked whether to continue. Without a terminal
-/// to ask in, Rojo does not connect unless `--force` is given.
+/// to ask in, or with `--no-prompt`, Rojo lists them and does not connect
+/// unless `--force` is given.
+///
+/// If Studio is already connecting, for example because it is waiting for
+/// changes to be confirmed after an earlier `rojo connect` was interrupted,
+/// this takes over that connection.
 #[derive(Debug, Parser)]
 pub struct ConnectCommand {
     /// Path to the project being served, used to find the server's address and
@@ -90,6 +95,12 @@ pub struct ConnectCommand {
     /// need confirming. Those changes in Studio will be overwritten.
     #[clap(long, short)]
     pub force: bool,
+
+    /// Never ask in the terminal. If Studio has changes that need confirming,
+    /// list them and do not connect. Use this from scripts and other tools
+    /// that cannot answer a prompt, then re-run with `--force` to accept.
+    #[clap(long, conflicts_with = "force")]
+    pub no_prompt: bool,
 
     /// Only connect a Studio window that has this place open.
     #[clap(long)]
@@ -143,6 +154,7 @@ impl ConnectCommand {
             request_id,
             project_name: response.project_name,
             force: self.force,
+            can_prompt: !self.no_prompt && io::stdin().is_terminal(),
             place_id: self.place_id,
             timeout: Duration::from_secs(self.timeout),
             verbose: global.verbosity > 0,
@@ -215,7 +227,8 @@ fn connectable_address(bind_address: IpAddr) -> IpAddr {
 enum AbortReason {
     /// The user said no at the prompt.
     Declined,
-    /// There was no terminal to ask in, and `--force` wasn't given.
+    /// There was no terminal to ask in, or `--no-prompt` was given, and
+    /// `--force` wasn't.
     NotInteractive,
 }
 
@@ -226,6 +239,8 @@ struct Waiter<'a> {
     request_id: ConnectRequestId,
     project_name: String,
     force: bool,
+    /// Whether the user can be asked to confirm changes in the terminal.
+    can_prompt: bool,
     place_id: Option<u64>,
     timeout: Duration,
     verbose: bool,
@@ -379,7 +394,7 @@ impl Waiter<'_> {
                 // The plugin accepts forced requests without asking, but answer
                 // anyway in case it asked.
                 self.decide(ConnectDecision::Accept)?;
-            } else if io::stdin().is_terminal() {
+            } else if self.can_prompt {
                 write!(
                     self.out,
                     "Accept these changes and connect? You can also answer in Studio. [y/N] "
@@ -501,9 +516,9 @@ impl Waiter<'_> {
         match self.abort_reason {
             Some(AbortReason::NotInteractive) => format_err!(
                 "Studio has changes that need confirming before syncing (listed above), so Rojo \
-                 did not connect.\n\
-                 Re-run with --force to sync anyway, or run `rojo connect` in a terminal to be \
-                 asked."
+                 did not connect. Studio was left unchanged.\n\
+                 Re-run with --force to accept these changes and sync, or run `rojo connect` in \
+                 a terminal without --no-prompt to be asked."
             ),
             Some(AbortReason::Declined) => {
                 format_err!("Did not connect. Studio was left unchanged.")
@@ -543,8 +558,8 @@ impl Waiter<'_> {
                 "\nMake sure that:\
                  \n  - Roblox Studio is open, with the Rojo plugin from this build of Rojo \
                  installed (run `rojo plugin install`)\
-                 \n  - the plugin isn't already connecting, and its 'Allow CLI Connect' setting \
-                 is on\
+                 \n  - the plugin isn't connected to another Rojo server, and its 'Allow CLI \
+                 Connect' setting is on\
                  \n  - the plugin's address and port are set to {}",
                 self.client.display_address
             ));

@@ -184,4 +184,115 @@ return function()
 		expect(summary.totalEntries).to.equal(250)
 		expect(#summary.entries).to.equal(200)
 	end)
+
+	describe("Session", function()
+		-- Stands in for CliConnect.Request, recording what it was told rather
+		-- than sending it to a server.
+		local function fakeRequest(force: boolean?)
+			local request = {
+				force = force == true,
+				declined = false,
+				reports = {},
+				waiting = false,
+				answer = nil,
+			}
+
+			function request:progress(text)
+				table.insert(self.reports, { "progress", text })
+			end
+			function request:connected(projectName)
+				table.insert(self.reports, { "connected", projectName })
+			end
+			function request:aborted(reason)
+				table.insert(self.reports, { "aborted", reason })
+			end
+			function request:failed(message)
+				table.insert(self.reports, { "failed", message })
+			end
+			function request:awaitDecision(_instanceMap, _patch, onDecision)
+				self.waiting = true
+				self.answer = onDecision
+				return function()
+					self.waiting = false
+				end
+			end
+
+			return request
+		end
+
+		local function newSession(request)
+			local decisions = {}
+			local session = CliConnect.Session.new(request, function(decision)
+				table.insert(decisions, decision)
+			end)
+			return session, decisions
+		end
+
+		it("should let a newer request take over a pending confirmation", function()
+			local old = fakeRequest()
+			local session, decisions = newSession(old)
+
+			session:confirming(instanceMap, PatchSet.newEmpty())
+			expect(old.waiting).to.equal(true)
+
+			local new = fakeRequest()
+			session:attach(new)
+
+			expect(old.waiting).to.equal(false)
+			expect(old.reports[1][1]).to.equal("failed")
+			expect(new.waiting).to.equal(true)
+
+			new.answer("Accept")
+			expect(decisions[1]).to.equal("Accept")
+		end)
+
+		it("should let a request take over a confirmation started from Studio", function()
+			local session, decisions = newSession(nil)
+			session:confirming(instanceMap, PatchSet.newEmpty())
+
+			local request = fakeRequest()
+			session:attach(request)
+
+			expect(request.waiting).to.equal(true)
+			request.answer("Abort")
+			expect(decisions[1]).to.equal("Abort")
+		end)
+
+		it("should accept right away when a forced request takes over a confirmation", function()
+			local session, decisions = newSession(fakeRequest())
+			session:confirming(instanceMap, PatchSet.newEmpty())
+
+			local forced = fakeRequest(true)
+			session:attach(forced)
+
+			expect(forced.waiting).to.equal(false)
+			expect(decisions[1]).to.equal("Accept")
+		end)
+
+		it("should report progress to a request that takes over while connecting", function()
+			local session = newSession(nil)
+			local request = fakeRequest()
+			session:attach(request, "Hydrating instance map...")
+
+			expect(request.waiting).to.equal(false)
+			expect(request.reports[1][1]).to.equal("progress")
+			expect(request.reports[1][2]).to.equal("Hydrating instance map...")
+		end)
+
+		it("should report an abort to the request that took over", function()
+			local old = fakeRequest()
+			local session = newSession(old)
+			session:confirming(instanceMap, PatchSet.newEmpty())
+
+			local new = fakeRequest()
+			session:attach(new)
+			session:answered("Abort")
+			session:disconnected("Aborted Rojo sync operation")
+
+			expect(session.ended).to.equal(true)
+			expect(new.reports[#new.reports][1]).to.equal("aborted")
+			-- The old request was already told it was taken over.
+			expect(#old.reports).to.equal(1)
+		end)
+	end)
 end

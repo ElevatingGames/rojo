@@ -108,6 +108,43 @@ fn changes_abort_without_terminal() {
 }
 
 #[test]
+fn no_prompt_lists_changes_and_aborts() {
+    run_serve_test("empty", |session, _| {
+        let plugin = FakePlugin::new(&session, None);
+        let cli = spawn_connect(&session, &["--no-prompt"]);
+
+        let claim = plugin.claim();
+        plugin.report(
+            claim.request_id,
+            1,
+            ConnectState::Confirming,
+            None,
+            Some(example_changes()),
+        );
+
+        let decision = plugin.wait_for_decision(claim.request_id);
+        assert_eq!(decision, Some(ConnectDecision::Abort));
+
+        plugin.report(
+            claim.request_id,
+            2,
+            ConnectState::Aborted,
+            Some("Aborted Rojo sync operation"),
+            None,
+        );
+
+        let output = finish(cli);
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+
+        assert!(!output.status.success(), "rojo connect should fail");
+        assert!(stdout.contains("- Workspace.OldPart (Part)"), "{stdout}");
+        assert!(stderr.contains("left unchanged"), "{stderr}");
+        assert!(stderr.contains("--force"), "{stderr}");
+    });
+}
+
+#[test]
 fn force_accepts_confirmation() {
     run_serve_test("empty", |session, _| {
         let plugin = FakePlugin::new(&session, None);

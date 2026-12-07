@@ -630,7 +630,7 @@ function App:startCliConnectListener()
 		local failures = 0
 
 		while self.cliConnectListener == token do
-			if self.serveSession ~= nil or not Settings:get("allowCliConnect") then
+			if not self:canTakeCliRequest() or not Settings:get("allowCliConnect") then
 				task.wait(1)
 				continue
 			end
@@ -672,19 +672,39 @@ function App:stopCliConnectListener()
 	end
 end
 
+--[[
+	Whether a `rojo connect` request could be acted on: either there's no
+	session, or the session is still connecting or waiting for confirmation, in
+	which case the request takes it over.
+]]
+function App:canTakeCliRequest(): boolean
+	if self.serveSession == nil then
+		return true
+	end
+
+	return self.cliSession ~= nil and not self.cliSession.ended
+end
+
 function App:startCliSession(baseUrl: string, claim)
 	local cliRequest = CliConnect.Request.new(baseUrl, claim)
 
-	-- Let the CLI know this plugin picked up the request.
-	cliRequest:progress("Studio is preparing to connect...")
+	if self.serveSession == nil then
+		-- Let the CLI know this plugin picked up the request.
+		cliRequest:progress("Studio is preparing to connect...")
 
-	if self.serveSession ~= nil then
+		Log.info("Connecting because 'rojo connect' was run")
+		self:startSession(cliRequest)
+	elseif self.cliSession ~= nil and not self.cliSession.ended then
+		Log.info("'rojo connect' took over the connection in progress")
+		self.cliSession:attach(cliRequest, self.state.connectingText)
+	elseif self.serveSession:getStatus() == ServeSession.Status.Connected then
+		-- The listener only polls the server the plugin is set to, so this is
+		-- the server that asked. It can still ask before it sees the plugin's
+		-- WebSocket open.
+		cliRequest:connected(self.state.projectName)
+	else
 		cliRequest:failed("Studio is already connecting to a Rojo server.")
-		return
 	end
-
-	Log.info("Connecting because 'rojo connect' was run")
-	self:startSession(cliRequest)
 end
 
 function App:startSession(cliRequest)
@@ -722,14 +742,19 @@ function App:startSession(cliRequest)
 		twoWaySync = Settings:get("twoWaySync"),
 	})
 
+	-- Created even without a 'rojo connect' request, so that one can take over
+	-- this session while it's still connecting.
+	local cliSession = CliConnect.Session.new(cliRequest, function(decision)
+		self.confirmationBindable:Fire(decision)
+	end)
+	self.cliSession = cliSession
+
 	serveSession:setUpdateLoadingTextCallback(function(text: string)
 		self:setState({
 			connectingText = text,
 		})
 
-		if cliRequest then
-			cliRequest:progress(text)
-		end
+		cliSession:progress(text)
 	end)
 
 	self.cleanupPrecommit = serveSession:hookPrecommit(function(patch, instanceMap)
@@ -784,9 +809,7 @@ function App:startSession(cliRequest)
 			self:setPriorSyncInfo(host, port, details)
 			self:setRunningConnectionInfo(baseUrl)
 
-			if cliRequest then
-				cliRequest:connected(details)
-			end
+			cliSession:connected(details)
 
 			local address = ("%s:%s"):format(host, port)
 			self:setState({
@@ -803,17 +826,7 @@ function App:startSession(cliRequest)
 			self:releaseSyncLock()
 			self:clearRunningConnectionInfo()
 
-			-- This only reports anything if the session never finished
-			-- connecting.
-			if cliRequest then
-				if details == nil then
-					cliRequest:aborted("The session was disconnected in Studio before it finished connecting.")
-				elseif cliRequest.declined then
-					cliRequest:aborted(tostring(details))
-				else
-					cliRequest:failed(tostring(details))
-				end
-			end
+			cliSession:disconnected(details)
 			self:setState({
 				patchData = {
 					patch = PatchSet.newEmpty(),
@@ -855,7 +868,7 @@ function App:startSession(cliRequest)
 			return "Accept"
 		end
 
-		if cliRequest and cliRequest.force then
+		if cliSession:isForced() then
 			Log.trace("Accepting patch without confirmation because 'rojo connect --force' was run")
 			return "Accept"
 		end
@@ -938,23 +951,9 @@ function App:startSession(cliRequest)
 		})
 
 		-- 'rojo connect' can answer too. Whichever is answered first wins.
-		local stopWaitingForCli
-		if cliRequest then
-			stopWaitingForCli = cliRequest:awaitDecision(instanceMap, patch, function(decision)
-				self.confirmationBindable:Fire(decision)
-			end)
-		end
-
+		cliSession:confirming(instanceMap, patch)
 		local decision = self.confirmationEvent:Wait()
-
-		if cliRequest then
-			stopWaitingForCli()
-
-			-- Remembered here rather than recognized from ServeSession's error
-			-- message, so the disconnect an abort causes is reported to the
-			-- CLI as an abort even if that message changes.
-			cliRequest.declined = decision == "Abort"
-		end
+		cliSession:answered(decision)
 
 		return decision
 	end)
