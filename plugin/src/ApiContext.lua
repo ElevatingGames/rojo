@@ -219,7 +219,8 @@ function ApiContext:write(patch)
 end
 
 function ApiContext:connectWebSocket(packetHandlers)
-	local url = ("%s/api/socket/%s"):format(self.__baseUrl, self.__messageCursor)
+	-- The place ID lets `rojo connect` tell which of a project's places are connected.
+	local url = ("%s/api/socket/%s?placeId=%d"):format(self.__baseUrl, self.__messageCursor, game.PlaceId)
 	-- Convert HTTP/HTTPS URL to WS/WSS
 	url = url:gsub("^http://", "ws://"):gsub("^https://", "wss://")
 

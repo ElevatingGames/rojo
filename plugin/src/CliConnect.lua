@@ -33,12 +33,16 @@ local CliConnect = {}
 	Waits for a connect request to claim from the server at `baseUrl`.
 	Resolves with the claimed request, or nil if there wasn't one before the
 	server's poll timed out.
+
+	`guessed` tells the server this place has no endpoint of its own saved, so
+	it only hands over requests that name this place.
 ]]
-function CliConnect.poll(baseUrl: string)
+function CliConnect.poll(baseUrl: string, guessed: boolean)
 	local body = Http.msgpackEncode({
 		-- Sent as a string, since msgpack would turn large place IDs into floats.
 		placeId = string.format("%d", game.PlaceId),
 		placeName = game.Name,
+		guessed = guessed,
 	})
 
 	return Http.post(baseUrl .. "/api/connect/poll", body):andThen(Http.Response.msgpack):andThen(function(response)

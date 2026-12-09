@@ -75,8 +75,10 @@ pub struct ConnectBroker {
     /// Wakes long-polling plugins whenever a request changes.
     changed: watch::Sender<()>,
 
-    /// The number of plugins currently subscribed over a WebSocket.
-    open_sockets: AtomicUsize,
+    /// The place each plugin currently subscribed over a WebSocket has open,
+    /// keyed by subscription. `None` for plugins that don't say.
+    open_sockets: Mutex<HashMap<usize, Option<u64>>>,
+    next_socket: AtomicUsize,
 }
 
 /// Outcome of [`ConnectBroker::create`].
@@ -93,11 +95,14 @@ pub enum UpdateError {
 
 /// Holds open a WebSocket subscription's place in
 /// [`ConnectBroker::open_sockets`] until dropped.
-pub struct SocketGuard(Arc<ConnectBroker>);
+pub struct SocketGuard {
+    broker: Arc<ConnectBroker>,
+    key: usize,
+}
 
 impl Drop for SocketGuard {
     fn drop(&mut self) {
-        self.0.open_sockets.fetch_sub(1, Ordering::SeqCst);
+        self.broker.sockets().remove(&self.key);
     }
 }
 
@@ -168,7 +173,23 @@ impl Record {
     }
 
     /// Whether a plugin with the given place open may claim this request.
-    fn accepts(&self, place_id: Option<u64>, filter: &PlaceFilter) -> bool {
+    ///
+    /// A plugin with no endpoint saved for its place also polls servers it only
+    /// guessed at. Those may claim a request only if it names their place,
+    /// through `--place-id` or `servePlaceIds`, so that an unrelated place
+    /// never connects to the wrong project.
+    fn accepts(&self, place_id: Option<u64>, guessed: bool, filter: &PlaceFilter) -> bool {
+        if guessed {
+            return place_id.is_some_and(|place_id| {
+                let named = self.place_id == Some(place_id)
+                    || filter
+                        .serve_place_ids
+                        .as_ref()
+                        .is_some_and(|ids| ids.contains(&place_id));
+                named && filter.allows(place_id)
+            });
+        }
+
         match place_id {
             Some(place_id) => {
                 self.place_id.is_none_or(|wanted| wanted == place_id) && filter.allows(place_id)
@@ -220,7 +241,8 @@ impl ConnectBroker {
         Self {
             records: Mutex::new(HashMap::new()),
             changed,
-            open_sockets: AtomicUsize::new(0),
+            open_sockets: Mutex::new(HashMap::new()),
+            next_socket: AtomicUsize::new(0),
         }
     }
 
@@ -236,14 +258,37 @@ impl ConnectBroker {
         self.changed.send_replace(());
     }
 
-    /// Counts a plugin as connected for as long as the returned guard lives.
-    pub fn track_socket(self: &Arc<Self>) -> SocketGuard {
-        self.open_sockets.fetch_add(1, Ordering::SeqCst);
-        SocketGuard(Arc::clone(self))
+    fn sockets(&self) -> MutexGuard<'_, HashMap<usize, Option<u64>>> {
+        self.open_sockets
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// Counts a plugin with the given place open as connected for as long as
+    /// the returned guard lives.
+    pub fn track_socket(self: &Arc<Self>, place_id: Option<u64>) -> SocketGuard {
+        let key = self.next_socket.fetch_add(1, Ordering::SeqCst);
+        self.sockets().insert(key, place_id);
+        SocketGuard {
+            broker: Arc::clone(self),
+            key,
+        }
+    }
+
+    /// Whether a plugin that could answer this request is already connected.
+    /// One server can sync several places, so a request for one place isn't
+    /// answered by another place's connection.
+    fn is_connected(&self, request: &ConnectRequest) -> bool {
+        self.sockets()
+            .values()
+            .any(|open| match (request.place_id, open) {
+                (Some(wanted), Some(open)) => wanted == *open,
+                _ => true,
+            })
     }
 
     pub fn create(&self, request: ConnectRequest) -> CreateOutcome {
-        if self.open_sockets.load(Ordering::SeqCst) > 0 {
+        if self.is_connected(&request) {
             return CreateOutcome::AlreadyConnected;
         }
 
@@ -320,6 +365,7 @@ impl ConnectBroker {
     pub async fn poll(
         &self,
         plugin: ConnectPluginInfo,
+        guessed: bool,
         filter: PlaceFilter,
     ) -> Option<ClaimedConnectRequest> {
         // Subscribe before checking so that a request created in between still
@@ -328,7 +374,7 @@ impl ConnectBroker {
         let deadline = tokio::time::Instant::now() + LONG_POLL_TIMEOUT;
 
         loop {
-            if let Some(claim) = self.try_claim(&plugin, &filter) {
+            if let Some(claim) = self.try_claim(&plugin, guessed, &filter) {
                 return Some(claim);
             }
 
@@ -342,6 +388,7 @@ impl ConnectBroker {
     fn try_claim(
         &self,
         plugin: &ConnectPluginInfo,
+        guessed: bool,
         filter: &PlaceFilter,
     ) -> Option<ClaimedConnectRequest> {
         let now = Instant::now();
@@ -355,7 +402,7 @@ impl ConnectBroker {
                 continue;
             }
 
-            if record.accepts(plugin.place_id, filter) {
+            if record.accepts(plugin.place_id, guessed, filter) {
                 if oldest.is_none_or(|(_, created_at)| record.created_at < created_at) {
                     oldest = Some((*id, record.created_at));
                 }
@@ -565,7 +612,11 @@ async fn route(
             };
 
             let request = broker
-                .poll(plugin, PlaceFilter::from_session(serve_session))
+                .poll(
+                    plugin,
+                    body.guessed,
+                    PlaceFilter::from_session(serve_session),
+                )
                 .await;
 
             Ok(msgpack_ok(ConnectPollResponse { request }))
@@ -732,12 +783,16 @@ mod test {
             place_id: None,
         }));
 
-        let claim = broker.try_claim(&plugin(Some(5)), &no_filter()).unwrap();
+        let claim = broker
+            .try_claim(&plugin(Some(5)), false, &no_filter())
+            .unwrap();
         assert_eq!(claim.request_id, id);
         assert!(claim.force);
 
         // A request can only be claimed once.
-        assert!(broker.try_claim(&plugin(Some(5)), &no_filter()).is_none());
+        assert!(broker
+            .try_claim(&plugin(Some(5)), false, &no_filter())
+            .is_none());
 
         let status = broker.status(id).unwrap();
         assert_eq!(status.state, ConnectState::Connecting);
@@ -759,17 +814,25 @@ mod test {
             place_id: Some(10),
         }));
 
-        assert!(broker.try_claim(&plugin(Some(11)), &no_filter()).is_none());
-        assert!(broker.try_claim(&plugin(None), &no_filter()).is_none());
+        assert!(broker
+            .try_claim(&plugin(Some(11)), false, &no_filter())
+            .is_none());
+        assert!(broker
+            .try_claim(&plugin(None), false, &no_filter())
+            .is_none());
         assert_eq!(broker.status(id).unwrap().ineligible_place_ids, vec![11]);
 
         let blocked = PlaceFilter {
             serve_place_ids: None,
             blocked_place_ids: Some(HashSet::from([10])),
         };
-        assert!(broker.try_claim(&plugin(Some(10)), &blocked).is_none());
+        assert!(broker
+            .try_claim(&plugin(Some(10)), false, &blocked)
+            .is_none());
 
-        let claim = broker.try_claim(&plugin(Some(10)), &no_filter()).unwrap();
+        let claim = broker
+            .try_claim(&plugin(Some(10)), false, &no_filter())
+            .unwrap();
         assert_eq!(claim.request_id, id);
     }
 
@@ -783,15 +846,15 @@ mod test {
             blocked_place_ids: None,
         };
 
-        assert!(broker.try_claim(&plugin(Some(3)), &filter).is_none());
-        assert!(broker.try_claim(&plugin(Some(2)), &filter).is_some());
+        assert!(broker.try_claim(&plugin(Some(3)), false, &filter).is_none());
+        assert!(broker.try_claim(&plugin(Some(2)), false, &filter).is_some());
     }
 
     #[test]
     fn already_connected() {
         let broker = Arc::new(ConnectBroker::new());
 
-        let guard = broker.track_socket();
+        let guard = broker.track_socket(None);
         assert!(matches!(
             broker.create(ConnectRequest::default()),
             CreateOutcome::AlreadyConnected
@@ -805,10 +868,66 @@ mod test {
     }
 
     #[test]
+    fn already_connected_is_per_place() {
+        let broker = Arc::new(ConnectBroker::new());
+        let _guard = broker.track_socket(Some(1));
+
+        let for_place = |place_id| ConnectRequest {
+            force: false,
+            place_id: Some(place_id),
+        };
+
+        assert!(matches!(
+            broker.create(for_place(1)),
+            CreateOutcome::AlreadyConnected
+        ));
+        assert!(matches!(
+            broker.create(for_place(2)),
+            CreateOutcome::Created(_)
+        ));
+        assert!(matches!(
+            broker.create(ConnectRequest::default()),
+            CreateOutcome::AlreadyConnected
+        ));
+    }
+
+    #[test]
+    fn guessed_polls_only_claim_named_places() {
+        let broker = ConnectBroker::new();
+        let id = created(broker.create(ConnectRequest::default()));
+
+        // Neither the request nor the project names place 7.
+        assert!(broker
+            .try_claim(&plugin(Some(7)), true, &no_filter())
+            .is_none());
+        assert!(broker
+            .try_claim(&plugin(None), true, &no_filter())
+            .is_none());
+
+        let serving = PlaceFilter {
+            serve_place_ids: Some(HashSet::from([7])),
+            blocked_place_ids: None,
+        };
+        let claim = broker.try_claim(&plugin(Some(7)), true, &serving).unwrap();
+        assert_eq!(claim.request_id, id);
+
+        let id = created(broker.create(ConnectRequest {
+            force: false,
+            place_id: Some(8),
+        }));
+        let claim = broker
+            .try_claim(&plugin(Some(8)), true, &no_filter())
+            .unwrap();
+        assert_eq!(claim.request_id, id);
+    }
+
+    #[test]
     fn confirmation_decision() {
         let broker = ConnectBroker::new();
         let id = created(broker.create(ConnectRequest::default()));
-        broker.try_claim(&plugin(None), &no_filter()).unwrap();
+        broker
+            .try_claim(&plugin(None), false, &no_filter())
+            .unwrap();
 
         // There's nothing to decide on until the plugin asks for confirmation.
         assert_eq!(broker.decide(id, ConnectDecision::Accept), Some(false));
@@ -832,7 +951,9 @@ mod test {
     fn stale_updates_are_ignored() {
         let broker = ConnectBroker::new();
         let id = created(broker.create(ConnectRequest::default()));
-        broker.try_claim(&plugin(None), &no_filter()).unwrap();
+        broker
+            .try_claim(&plugin(None), false, &no_filter())
+            .unwrap();
 
         assert!(broker
             .update(id, update(2, ConnectState::Confirming))
@@ -860,7 +981,9 @@ mod test {
         let id = created(broker.create(ConnectRequest::default()));
 
         assert_eq!(broker.cancel(id).unwrap().state, ConnectState::Cancelled);
-        assert!(broker.try_claim(&plugin(None), &no_filter()).is_none());
+        assert!(broker
+            .try_claim(&plugin(None), false, &no_filter())
+            .is_none());
     }
 
     #[test]
@@ -871,7 +994,9 @@ mod test {
         broker.lock().get_mut(&id).unwrap().last_cli_activity =
             Instant::now() - CLI_ABANDON_TIMEOUT - Duration::from_secs(1);
 
-        assert!(broker.try_claim(&plugin(None), &no_filter()).is_none());
+        assert!(broker
+            .try_claim(&plugin(None), false, &no_filter())
+            .is_none());
     }
 
     #[tokio::test]
@@ -880,7 +1005,7 @@ mod test {
 
         let poller = {
             let broker = Arc::clone(&broker);
-            tokio::spawn(async move { broker.poll(plugin(None), no_filter()).await })
+            tokio::spawn(async move { broker.poll(plugin(None), false, no_filter()).await })
         };
 
         tokio::time::sleep(Duration::from_millis(50)).await;

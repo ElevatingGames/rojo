@@ -120,6 +120,15 @@ impl ApiService {
             }
         };
 
+        // The plugin names the place it has open, so that `rojo connect` can
+        // tell which places are connected.
+        let place_id = request.uri().query().and_then(|query| {
+            query
+                .split('&')
+                .find_map(|pair| pair.strip_prefix("placeId="))
+                .and_then(|id| id.parse().ok())
+        });
+
         // Upgrade the connection to WebSocket
         let (response, websocket) = match upgrade(request, None) {
             Ok(result) => result,
@@ -133,9 +142,9 @@ impl ApiService {
 
         let serve_session = Arc::clone(&self.serve_session);
 
-        // While this subscription is open, `rojo connect` reports that Studio is
-        // already connected.
-        let socket_guard = self.connect_broker.track_socket();
+        // While this subscription is open, `rojo connect` reports that this
+        // place is already connected.
+        let socket_guard = self.connect_broker.track_socket(place_id);
 
         // Spawn a task to handle the WebSocket connection
         tokio::spawn(async move {

@@ -604,12 +604,46 @@ function App:useRunningConnectionInfo()
 	self.setPort(port)
 end
 
-function App:getBaseUrl(): string
-	local host, port = self:getHostAndPort()
-
+local function toBaseUrl(host: string, port: string): string
 	return if string.find(host, "^https?://")
 		then string.format("%s:%s", host, port)
 		else string.format("http://%s:%s", host, port)
+end
+
+function App:getBaseUrl(): string
+	return toBaseUrl(self:getHostAndPort())
+end
+
+--[[
+	The servers to listen to for `rojo connect` requests: the one the plugin is
+	set to and, while no endpoint is set for this place, the ones saved for
+	other places. One server often serves several places of a game, and a place
+	that was never connected would otherwise only listen on the default port.
+]]
+function App:getCliConnectEndpoints()
+	local host, port = self:getHostAndPort()
+	local own = toBaseUrl(host, port)
+	local endpoints = {
+		{ baseUrl = own, host = host, port = port, guessed = false },
+	}
+
+	if #self.host:getValue() > 0 or #self.port:getValue() > 0 then
+		return endpoints
+	end
+
+	local seen = { [own] = true }
+	for _, info in Settings:get("priorEndpoints") or {} do
+		local otherHost = info.host or Config.defaultHost
+		local otherPort = info.port or Config.defaultPort
+		local baseUrl = toBaseUrl(otherHost, otherPort)
+
+		if not seen[baseUrl] then
+			seen[baseUrl] = true
+			table.insert(endpoints, { baseUrl = baseUrl, host = otherHost, port = otherPort, guessed = true })
+		end
+	end
+
+	return endpoints
 end
 
 --[[
@@ -635,22 +669,40 @@ function App:startCliConnectListener()
 				continue
 			end
 
-			local baseUrl = self:getBaseUrl()
-			local success, result = CliConnect.poll(baseUrl):await()
+			local anyReached, onlyConnectFailures = false, true
+			local polls = {}
+
+			for _, endpoint in self:getCliConnectEndpoints() do
+				local poll = CliConnect.poll(endpoint.baseUrl, endpoint.guessed)
+					:andThen(function(claim)
+						anyReached = true
+						if claim == nil then
+							return
+						end
+
+						if self.cliConnectListener ~= token then
+							CliConnect.Request.new(endpoint.baseUrl, claim):failed("The Rojo plugin was unloaded.")
+						else
+							self:startCliSession(endpoint, claim)
+						end
+					end)
+					:catch(function(err)
+						if not CliConnect.isConnectFailure(err) then
+							onlyConnectFailures = false
+						end
+					end)
+
+				table.insert(polls, poll)
+			end
+
+			Promise.allSettled(polls):await()
 
 			if self.cliConnectListener ~= token then
-				if success and result ~= nil then
-					CliConnect.Request.new(baseUrl, result):failed("The Rojo plugin was unloaded.")
-				end
 				break
 			end
 
-			if success then
+			if anyReached then
 				failures = 0
-
-				if result ~= nil then
-					self:startCliSession(baseUrl, result)
-				end
 			else
 				failures += 1
 
@@ -658,8 +710,7 @@ function App:startCliConnectListener()
 				-- connect` works soon after `rojo serve` starts. Other errors,
 				-- like a server without `rojo connect` support, are retried less
 				-- often.
-				local delay = if CliConnect.isConnectFailure(result) then math.min(failures, 5) else 15
-				task.wait(delay)
+				task.wait(if onlyConnectFailures then math.min(failures, 5) else 15)
 			end
 		end
 	end)
@@ -685,21 +736,28 @@ function App:canTakeCliRequest(): boolean
 	return self.cliSession ~= nil and not self.cliSession.ended
 end
 
-function App:startCliSession(baseUrl: string, claim)
-	local cliRequest = CliConnect.Request.new(baseUrl, claim)
+function App:startCliSession(endpoint, claim)
+	local cliRequest = CliConnect.Request.new(endpoint.baseUrl, claim)
 
 	if self.serveSession == nil then
 		-- Let the CLI know this plugin picked up the request.
 		cliRequest:progress("Studio is preparing to connect...")
 
+		-- Connect to the server that asked, which may be one this place was
+		-- only listening to because another place saved it.
+		self.setHost(endpoint.host)
+		self.setPort(endpoint.port)
+
 		Log.info("Connecting because 'rojo connect' was run")
 		self:startSession(cliRequest)
+	elseif self.serveSession.__apiContext.__baseUrl ~= endpoint.baseUrl then
+		-- Polls to several servers can each claim a request at the same time.
+		cliRequest:failed("Studio is already connecting to another Rojo server.")
 	elseif self.cliSession ~= nil and not self.cliSession.ended then
 		Log.info("'rojo connect' took over the connection in progress")
 		self.cliSession:attach(cliRequest, self.state.connectingText)
 	elseif self.serveSession:getStatus() == ServeSession.Status.Connected then
-		-- The listener only polls the server the plugin is set to, so this is
-		-- the server that asked. It can still ask before it sees the plugin's
+		-- The server that asked can do so before it sees the plugin's
 		-- WebSocket open.
 		cliRequest:connected(self.state.projectName)
 	else

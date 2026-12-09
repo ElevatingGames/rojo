@@ -449,6 +449,11 @@ pub struct ConnectPollRequest {
     /// encoder turns integers above 2^32 into floats.
     pub place_id: Option<String>,
     pub place_name: Option<String>,
+
+    /// Set when the plugin has no endpoint saved for its place, so it's polling
+    /// this server on a guess rather than because it was told to.
+    #[serde(default)]
+    pub guessed: bool,
 }
 
 /// Response body from `POST /api/connect/poll`.

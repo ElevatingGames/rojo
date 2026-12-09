@@ -386,6 +386,7 @@ fn poll_request(place_id: Option<&str>) -> ConnectPollRequest {
     ConnectPollRequest {
         place_id: place_id.map(str::to_owned),
         place_name: Some("Test Place".to_owned()),
+        guessed: false,
     }
 }
 
