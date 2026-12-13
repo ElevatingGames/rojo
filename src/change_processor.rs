@@ -2,7 +2,7 @@ use crossbeam_channel::{select, Receiver, RecvError, Sender};
 use jod_thread::JoinHandle;
 use memofs::{IoResultExt, Vfs, VfsEvent};
 use rbx_dom_weak::types::{Ref, Variant};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::{
     fs,
     sync::{Arc, Mutex},
@@ -168,16 +168,8 @@ impl JobThreadContext {
         // For a given VFS event, we might have many changes to different parts
         // of the tree. Calculate and apply all of these changes.
         let applied_patches = match event {
-            VfsEvent::Create(path) | VfsEvent::Write(path) => {
-                self.apply_patches(self.vfs.canonicalize(&path).unwrap())
-            }
-            VfsEvent::Remove(path) => {
-                // MemoFS does not track parent removals yet, so we can canonicalize
-                // the parent path safely and then append the removed path's file name.
-                let parent = path.parent().unwrap();
-                let file_name = path.file_name().unwrap();
-                let parent_normalized = self.vfs.canonicalize(parent).unwrap();
-                self.apply_patches(parent_normalized.join(file_name))
+            VfsEvent::Create(path) | VfsEvent::Write(path) | VfsEvent::Remove(path) => {
+                self.apply_patches(canonicalize_event_path(&self.vfs, &path))
             }
             _ => {
                 log::warn!("Unhandled VFS event: {:?}", event);
@@ -294,6 +286,25 @@ impl JobThreadContext {
     }
 }
 
+/// Canonicalizes the path of a VFS event, even if it no longer exists.
+///
+/// Files can disappear before we process their events, whether or not the event
+/// was a removal, and so can the folders containing them. In that case, the
+/// nearest ancestor that still exists is canonicalized instead and the missing
+/// part of the path is appended to it.
+fn canonicalize_event_path(vfs: &Vfs, path: &Path) -> PathBuf {
+    for ancestor in path.ancestors() {
+        if let Ok(canonical) = vfs.canonicalize(ancestor) {
+            return match path.strip_prefix(ancestor) {
+                Ok(missing) if !missing.as_os_str().is_empty() => canonical.join(missing),
+                _ => canonical,
+            };
+        }
+    }
+
+    path.to_path_buf()
+}
+
 fn compute_and_apply_changes(tree: &mut RojoTree, vfs: &Vfs, id: Ref) -> Option<AppliedPatchSet> {
     let metadata = tree
         .get_metadata(id)
@@ -382,4 +393,54 @@ fn compute_and_apply_changes(tree: &mut RojoTree, vfs: &Vfs, id: Ref) -> Option<
     };
 
     Some(applied_patch_set)
+}
+
+#[cfg(test)]
+mod test {
+    use super::*;
+
+    use memofs::{InMemoryFs, VfsSnapshot};
+
+    fn vfs_with_folder() -> Vfs {
+        let mut imfs = InMemoryFs::new();
+        imfs.load_snapshot(
+            "/project/src",
+            VfsSnapshot::dir([("file.luau", VfsSnapshot::file("return nil"))]),
+        )
+        .unwrap();
+        Vfs::new(imfs)
+    }
+
+    #[test]
+    fn event_path_of_existing_file() {
+        assert_eq!(
+            canonicalize_event_path(
+                &vfs_with_folder(),
+                Path::new("/project/src/../src/file.luau")
+            ),
+            PathBuf::from("/project/src/file.luau")
+        );
+    }
+
+    #[test]
+    fn event_path_of_missing_file() {
+        assert_eq!(
+            canonicalize_event_path(
+                &vfs_with_folder(),
+                Path::new("/project/src/../src/gone.luau")
+            ),
+            PathBuf::from("/project/src/gone.luau")
+        );
+    }
+
+    #[test]
+    fn event_path_of_file_in_missing_folder() {
+        assert_eq!(
+            canonicalize_event_path(
+                &vfs_with_folder(),
+                Path::new("/project/src/gone/nested/file.luau")
+            ),
+            PathBuf::from("/project/src/gone/nested/file.luau")
+        );
+    }
 }
